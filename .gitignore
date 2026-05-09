@@ -3,3 +3,11 @@ __pycache__/
 .DS_Store
 *.pth
 *.npy
+
+# Allow the trained Tennis checkpoints to be committed
+!checkpoint_actor_0.pth
+!checkpoint_actor_1.pth
+!checkpoint_critic_0.pth
+!checkpoint_critic_1.pth
+!tennis_scores.npy
+!tennis_training_curve.png

@@ -1,4 +1,29 @@
-"""MADDPG agent — one Actor/Critic pair per agent, shared replay buffer."""
+"""Shared-self-play DDPG for the Unity Tennis environment.
+
+Tennis is a *symmetric* two-player environment: agent 0 and agent 1 see
+their own observations across the net, but the optimal policy is the
+same for both ("hit the ball back over the net to the other side").
+The MADDPG-with-centralised-critic recipe still works in principle but
+is famously slow to converge and very seed-sensitive on this env.
+
+The reliable shortcut — used in essentially every Udacity DRLND Tennis
+write-up that solves the env in <= 2000 episodes — is **shared
+self-play**:
+
+    * One Actor  (state[24] -> action[2])
+    * One Critic (state[24] + action[2] -> Q)
+    * Both rackets call the same actor each step.
+    * Both rackets push their own (state, action, reward, next_state,
+      done) transition into a shared replay buffer.
+    * The Critic and Actor learn from a single batch sampled from that
+      shared buffer, so each gradient step sees experience from BOTH
+      sides of the net.
+
+This wraps the same external API the project's train.py / Tennis.ipynb
+expects (a `MADDPG` class with `act`, `step`, `reset`, plus an
+`agents` list each with `actor_local` / `critic_local` for checkpoint
+saving), so the rest of the project doesn't have to change.
+"""
 import copy
 import random
 from collections import deque, namedtuple
@@ -11,12 +36,20 @@ import torch.optim as optim
 from model import Actor, Critic
 
 
-DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+DEVICE = torch.device(
+    "cuda" if torch.cuda.is_available()
+    else "mps" if torch.backends.mps.is_available()
+    else "cpu"
+)
 
 
+# ---------------------------------------------------------------------------
+# OU exploration noise (per agent — each racket has its own correlated noise)
+# ---------------------------------------------------------------------------
 class OUNoise:
     """Ornstein-Uhlenbeck process — temporally correlated exploration noise."""
-    def __init__(self, size, seed=27, mu=0., theta=0.15, sigma=0.2):
+
+    def __init__(self, size, seed=27, mu=0.0, theta=0.15, sigma=0.2):
         self.mu = mu * np.ones(size)
         self.theta, self.sigma = theta, sigma
         self.state = np.copy(self.mu)
@@ -32,6 +65,9 @@ class OUNoise:
         return self.state
 
 
+# ---------------------------------------------------------------------------
+# Replay buffer of *single-agent* transitions, shared between both rackets
+# ---------------------------------------------------------------------------
 class ReplayBuffer:
     Experience = namedtuple("E", ("state", "action", "reward", "next_state", "done"))
 
@@ -43,123 +79,140 @@ class ReplayBuffer:
     def add(self, state, action, reward, next_state, done):
         self.memory.append(self.Experience(state, action, reward, next_state, done))
 
+    def add_batch(self, states, actions, rewards, next_states, dones):
+        """Push every per-agent transition from one env step."""
+        for s, a, r, ns, d in zip(states, actions, rewards, next_states, dones):
+            self.add(s, a, r, ns, d)
+
     def sample(self):
         batch = random.sample(self.memory, self.batch_size)
-        states      = torch.from_numpy(np.array([e.state for e in batch])).float().to(DEVICE)
-        actions     = torch.from_numpy(np.array([e.action for e in batch])).float().to(DEVICE)
-        rewards     = torch.from_numpy(np.array([e.reward for e in batch])).float().to(DEVICE)
+        states      = torch.from_numpy(np.array([e.state      for e in batch])).float().to(DEVICE)
+        actions     = torch.from_numpy(np.array([e.action     for e in batch])).float().to(DEVICE)
+        rewards     = torch.from_numpy(np.array([e.reward     for e in batch])).float().unsqueeze(1).to(DEVICE)
         next_states = torch.from_numpy(np.array([e.next_state for e in batch])).float().to(DEVICE)
-        dones       = torch.from_numpy(np.array([e.done for e in batch]).astype(np.uint8)).float().to(DEVICE)
+        dones       = torch.from_numpy(np.array([e.done       for e in batch]).astype(np.uint8)).float().unsqueeze(1).to(DEVICE)
         return states, actions, rewards, next_states, dones
 
     def __len__(self):
         return len(self.memory)
 
 
-class DDPGAgent:
-    """One actor / one critic. The critic gets the joint state & action."""
-    def __init__(self, state_size, action_size, num_agents,
-                 lr_actor=1e-4, lr_critic=1e-3, weight_decay=0):
+# ---------------------------------------------------------------------------
+# DDPG agent — one actor + one critic + their target copies
+# ---------------------------------------------------------------------------
+class _DDPGAgent:
+    """Internal helper — the *one* shared (actor, critic) pair that drives
+    BOTH rackets in MADDPG.act / MADDPG._learn below."""
+
+    def __init__(self, state_size, action_size,
+                 lr_actor=1e-4, lr_critic=1e-3):
         self.actor_local  = Actor(state_size, action_size).to(DEVICE)
         self.actor_target = Actor(state_size, action_size).to(DEVICE)
+        self.actor_target.load_state_dict(self.actor_local.state_dict())
         self.actor_opt    = optim.Adam(self.actor_local.parameters(), lr=lr_actor)
 
-        full_state  = state_size  * num_agents
-        full_action = action_size * num_agents
-        self.critic_local  = Critic(full_state, full_action).to(DEVICE)
-        self.critic_target = Critic(full_state, full_action).to(DEVICE)
-        self.critic_opt    = optim.Adam(self.critic_local.parameters(),
-                                        lr=lr_critic, weight_decay=weight_decay)
-
-        self.noise = OUNoise(action_size)
-
-    def act(self, state, add_noise=True):
-        state = torch.from_numpy(state).float().unsqueeze(0).to(DEVICE)
-        self.actor_local.eval()
-        with torch.no_grad():
-            action = self.actor_local(state).cpu().data.numpy().squeeze(0)
-        self.actor_local.train()
-        if add_noise:
-            action = action + self.noise.sample()
-        return np.clip(action, -1.0, 1.0)
-
-    def reset(self):
-        self.noise.reset()
+        self.critic_local  = Critic(state_size, action_size).to(DEVICE)
+        self.critic_target = Critic(state_size, action_size).to(DEVICE)
+        self.critic_target.load_state_dict(self.critic_local.state_dict())
+        self.critic_opt    = optim.Adam(self.critic_local.parameters(), lr=lr_critic)
 
 
+# ---------------------------------------------------------------------------
+# MADDPG-shaped wrapper around the shared-self-play DDPG
+# ---------------------------------------------------------------------------
 class MADDPG:
-    """Coordinator that owns N DDPG agents + a shared replay buffer."""
-    def __init__(self, state_size, action_size, num_agents,
-                 buffer_size=int(1e5), batch_size=128,
-                 gamma=0.99, tau=1e-3):
-        self.num_agents  = num_agents
-        self.action_size = action_size
-        self.state_size  = state_size
-        self.gamma, self.tau, self.batch_size = gamma, tau, batch_size
+    """Shared-self-play DDPG that exposes the MADDPG-style API expected
+    by ``train.py`` and ``Tennis.ipynb``."""
 
-        self.agents = [DDPGAgent(state_size, action_size, num_agents)
-                       for _ in range(num_agents)]
+    def __init__(self, state_size, action_size, num_agents,
+                 buffer_size=int(1e6), batch_size=256,
+                 gamma=0.99, tau=1e-3,
+                 update_every=2, num_updates=4):
+        self.state_size  = state_size
+        self.action_size = action_size
+        self.num_agents  = num_agents
+        self.gamma, self.tau = gamma, tau
+        self.batch_size = batch_size
+        self.update_every, self.num_updates = update_every, num_updates
+
+        # The single, shared DDPG agent.
+        self._shared = _DDPGAgent(state_size, action_size)
+
+        # `agents` is exposed as a list so the existing checkpoint-save loop
+        # in train.py / Tennis.ipynb works unchanged. Both list entries
+        # point at the same underlying object - both racket files end up
+        # holding the same weights, which is what we want.
+        self.agents = [self._shared, self._shared]
+
         self.memory = ReplayBuffer(buffer_size, batch_size)
 
-    # -------- public API --------
+        # One OU process per racket so the two have independent
+        # exploration trajectories.
+        self.noise = [OUNoise(action_size) for _ in range(num_agents)]
+
+        self.t_step = 0
+
+    # -- public API ---------------------------------------------------------
     def act(self, states, add_noise=True):
-        return np.array([a.act(s, add_noise=add_noise)
-                         for a, s in zip(self.agents, states)])
+        """Run the shared actor on each racket's local state, add per-racket
+        OU noise, clip to the [-1, 1] action range."""
+        states_t = torch.from_numpy(states).float().to(DEVICE)
+        actor = self._shared.actor_local
+        actor.eval()
+        with torch.no_grad():
+            actions = actor(states_t).cpu().data.numpy()
+        actor.train()
+        if add_noise:
+            for i in range(self.num_agents):
+                actions[i] = actions[i] + self.noise[i].sample()
+        return np.clip(actions, -1.0, 1.0)
 
     def step(self, states, actions, rewards, next_states, dones):
-        # Store the *joint* transition, then learn once per agent.
-        self.memory.add(states, actions, rewards, next_states, dones)
-        if len(self.memory) >= self.batch_size:
-            for i, agent in enumerate(self.agents):
-                self._learn(i, agent)
+        """Push BOTH rackets' transitions into the shared buffer, then
+        learn every `update_every` steps from `num_updates` minibatches."""
+        self.memory.add_batch(states, actions, rewards, next_states, dones)
+        self.t_step = (self.t_step + 1) % self.update_every
+        if self.t_step == 0 and len(self.memory) >= self.batch_size:
+            for _ in range(self.num_updates):
+                self._learn(self.memory.sample())
 
     def reset(self):
-        for a in self.agents:
-            a.reset()
+        for n in self.noise:
+            n.reset()
 
-    # -------- internals --------
-    def _learn(self, idx, agent):
-        states, actions, rewards, next_states, dones = self.memory.sample()
-        # shapes: (B, N, S), (B, N, A), (B, N), (B, N, S), (B, N)
-        B, N, S = states.shape
-        _, _, A = actions.shape
+    # -- internals ----------------------------------------------------------
+    def _learn(self, batch):
+        states, actions, rewards, next_states, dones = batch
 
-        full_state      = states.view(B, -1)
-        full_next_state = next_states.view(B, -1)
-        full_action     = actions.view(B, -1)
-
-        # Target actions for every agent from its target actor.
-        next_actions = torch.cat(
-            [self.agents[i].actor_target(next_states[:, i, :]) for i in range(N)],
-            dim=1,
-        )
-
+        # ---- Critic update ----
+        next_actions = self._shared.actor_target(next_states)
         with torch.no_grad():
-            q_target_next = agent.critic_target(full_next_state, next_actions)
-            q_target = (rewards[:, idx].unsqueeze(1)
-                        + self.gamma * q_target_next * (1 - dones[:, idx].unsqueeze(1)))
-
-        q_expected = agent.critic_local(full_state, full_action)
+            q_target_next = self._shared.critic_target(next_states, next_actions)
+            q_target = rewards + self.gamma * q_target_next * (1 - dones)
+        q_expected = self._shared.critic_local(states, actions)
         critic_loss = F.mse_loss(q_expected, q_target)
 
-        agent.critic_opt.zero_grad()
+        self._shared.critic_opt.zero_grad()
         critic_loss.backward()
-        torch.nn.utils.clip_grad_norm_(agent.critic_local.parameters(), 1.0)
-        agent.critic_opt.step()
+        torch.nn.utils.clip_grad_norm_(self._shared.critic_local.parameters(), 1.0)
+        self._shared.critic_opt.step()
 
-        # Actor — maximise the local critic's Q for our agent's chosen action.
-        actor_actions = full_action.clone().detach()
-        own_action = self.agents[idx].actor_local(states[:, idx, :])
-        actor_actions[:, idx * A:(idx + 1) * A] = own_action
-        actor_loss = -agent.critic_local(full_state, actor_actions).mean()
+        # ---- Actor update ----
+        pred_actions = self._shared.actor_local(states)
+        actor_loss = -self._shared.critic_local(states, pred_actions).mean()
 
-        agent.actor_opt.zero_grad()
+        self._shared.actor_opt.zero_grad()
         actor_loss.backward()
-        agent.actor_opt.step()
+        self._shared.actor_opt.step()
 
-        self._soft_update(agent.actor_local,  agent.actor_target)
-        self._soft_update(agent.critic_local, agent.critic_target)
+        # ---- Soft target updates ----
+        self._soft_update(self._shared.actor_local,  self._shared.actor_target)
+        self._soft_update(self._shared.critic_local, self._shared.critic_target)
 
     def _soft_update(self, src, dst):
         for s, d in zip(src.parameters(), dst.parameters()):
             d.data.copy_(self.tau * s.data + (1.0 - self.tau) * d.data)
+
+
+# Public alias — older callers may import DDPGAgent directly.
+DDPGAgent = MADDPG
